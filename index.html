@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>AppSisto Photo</title>
-  <meta name="description" content="Jednoduchý editor obrázků: ořez, vrstvy, přechody, průhlednost, text.">
+  <meta name="description" content="Editor obrázků v prohlížeči: vrstvy, masky, ořez, přechody, průhlednost, text, PSD.">
   <meta name="theme-color" content="#2b2b2b">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
@@ -19,17 +19,22 @@
       <div id="toolbar"></div>
       <div id="workspace">
         <div id="tabs"></div>
-        <div id="stage">
-          <canvas id="view"></canvas>
-          <div id="welcome">
-            <div class="welcome-box">
-              <h1>AppSisto Photo</h1>
-              <p>Ořez, vrstvy, přechody, průhlednost a text. Vše běží jen ve vašem prohlížeči, obrázky se nikam neodesílají.</p>
-              <div class="welcome-btns">
-                <button id="welcomeOpen" class="primary">Otevřít obrázek</button>
-                <button id="welcomeNew">Nový dokument</button>
+        <div id="stageWrap">
+          <div class="ruler-corner"></div>
+          <canvas id="rulerTop" class="ruler" title="Táhněte dolů pro vodorovné vodítko"></canvas>
+          <canvas id="rulerLeft" class="ruler" title="Táhněte doprava pro svislé vodítko"></canvas>
+          <div id="stage">
+            <canvas id="view"></canvas>
+            <div id="welcome">
+              <div class="welcome-box">
+                <h1>AppSisto Photo</h1>
+                <p>Vrstvy, masky, ořez, přechody, průhlednost a text. Otevře i soubory PSD. Vše běží jen ve vašem prohlížeči, obrázky se nikam neodesílají.</p>
+                <div class="welcome-btns">
+                  <button id="welcomeOpen" class="primary">Otevřít obrázek nebo PSD</button>
+                  <button id="welcomeNew">Nový dokument</button>
+                </div>
+                <p class="dim">Obrázek sem můžete také přetáhnout nebo vložit ze schránky. <button id="welcomeHelp" class="link">Jak na to?</button></p>
               </div>
-              <p class="dim">Obrázek sem můžete také přetáhnout nebo vložit ze schránky.</p>
             </div>
           </div>
         </div>
@@ -59,7 +64,8 @@
       </div>
     </div>
   </div>
-  <input type="file" id="fileInput" hidden multiple accept="image/*,.asphoto">
+  <div id="tooltip" hidden></div>
+  <input type="file" id="fileInput" hidden multiple accept="image/*,.psd,.asphoto">
   <script type="module" src="js/main.js"></script>
 </body>
 </html>

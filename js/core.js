@@ -1,6 +1,6 @@
-// Jádro: stav aplikace, dokumenty, vrstvy, historie, vykreslování.
-// Pravidlo: plátno vrstvy se nikdy nemění na místě – před úpravou pixelů se
-// nahradí kopií (editCtx). Díky tomu mohou snímky historie plátna sdílet.
+// Jádro: stav aplikace, dokumenty, vrstvy (s maskou a styly), výběr, historie, vykreslování.
+// Pravidlo: plátna (vrstev, masek, výběru) se nikdy nemění na místě – před úpravou
+// se nahradí kopií. Díky tomu mohou snímky historie i mezipaměti plátna sdílet.
 
 export const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -11,12 +11,17 @@ export const S = {
   fg: '#000000',
   bg: '#ffffff',
   clipboard: null,   // {canvas, x, y}
-  preview: null,     // {layerId, draw(ctx, layer)} – dočasná náhrada vykreslení vrstvy
+  preview: null,     // {layerId, draw(ctx, layer)} nebo {layerId, target: 'pixels'|'mask', surface: () => ({canvas, x, y})}
   overlay: null,     // fn(ctx) – kreslení přes plátno v obrazovkových px
+  afterDraw: null,   // fn() – po vykreslení (pravítka)
+  showGuides: true,
   opts: {
     move: { autoSelect: true },
+    select: { mode: 'new', feather: 0 },
+    wand: { tolerance: 32, contiguous: true, allLayers: false },
     brush: { size: 30, hardness: 80, opacity: 100 },
     eraser: { size: 40, hardness: 80, opacity: 100 },
+    clone: { size: 40, hardness: 60, opacity: 100, aligned: true },
     gradient: { type: 'linear', preset: 'fg-bg', opacity: 100, reverse: false },
     bucket: { tolerance: 32, opacity: 100, contiguous: true },
     crop: { ratio: 'free' },
@@ -51,6 +56,11 @@ export function rgba(hex, a) {
   const [r, g, b] = hexToRgb(hex);
   return `rgba(${r},${g},${b},${a})`;
 }
+export function grayHex(hex) {
+  const [r, g, b] = hexToRgb(hex);
+  const v = Math.round(0.299 * r + 0.587 * g + 0.114 * b).toString(16).padStart(2, '0');
+  return '#' + v + v + v;
+}
 export const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
 let toastTimer = 0;
@@ -60,18 +70,18 @@ export function toast(msg) {
   t.textContent = msg;
   t.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2800);
 }
 
 // ---------- dokument a vrstvy ----------
 let uid = 1;
 export function newLayer(name, w, h, x = 0, y = 0) {
-  return { id: uid++, name, canvas: makeCanvas(w, h), x, y, opacity: 1, blend: 'source-over', visible: true, text: null };
+  return { id: uid++, name, canvas: makeCanvas(w, h), x, y, opacity: 1, blend: 'source-over', visible: true, text: null, mask: null, fx: null, editMask: false };
 }
 
 export function createDoc(name, w, h, bg = 'white') {
   const d = {
-    id: uid++, name, w, h, layers: [], activeId: null, selection: null,
+    id: uid++, name, w, h, layers: [], activeId: null, selection: null, guides: [],
     history: [], hIndex: -1, zoom: 1, panX: 0, panY: 0, dirty: false, counter: 1, lastPt: null,
   };
   if (bg !== 'none') {
@@ -126,36 +136,57 @@ export function insertLayer(l) {
   d.activeId = l.id;
 }
 
-// Vrátí kontext nové kopie plátna vrstvy (volitelně rozšířené tak, aby krylo celý dokument).
-export function editCtx(layer, cover = true) {
+// Plocha, do které se právě kreslí: pixely vrstvy, nebo její maska.
+export function surf(l) { return l.editMask && l.mask ? l.mask : l; }
+export function editingMask(l = activeLayer()) { return !!(l && l.editMask && l.mask); }
+
+// Nahradí plátno plochy kopií (volitelně rozšířenou tak, aby kryla celý dokument) a vrátí její kontext.
+export function editCtx(s, cover = true) {
   const d = S.doc;
-  let x0 = layer.x, y0 = layer.y, x1 = layer.x + layer.canvas.width, y1 = layer.y + layer.canvas.height;
+  let x0 = s.x, y0 = s.y, x1 = s.x + s.canvas.width, y1 = s.y + s.canvas.height;
   if (cover) { x0 = Math.min(x0, 0); y0 = Math.min(y0, 0); x1 = Math.max(x1, d.w); y1 = Math.max(y1, d.h); }
   const c = makeCanvas(x1 - x0, y1 - y0);
   const ctx = c.getContext('2d');
-  ctx.drawImage(layer.canvas, layer.x - x0, layer.y - y0);
-  layer.canvas = c; layer.x = x0; layer.y = y0;
+  ctx.drawImage(s.canvas, s.x - x0, s.y - y0);
+  s.canvas = c; s.x = x0; s.y = y0;
   return ctx;
 }
 
-// Kreslení do vrstvy v souřadnicích dokumentu, s ořezem na výběr.
-export function withLayerCtx(layer, fn) {
-  const ctx = editCtx(layer);
-  ctx.save();
-  ctx.translate(-layer.x, -layer.y);
+// Výsledek úpravy omezí na výběr: mimo výběr zůstane původní obsah, na měkkých okrajích se prolne.
+export function selBlend(before, after, x, y) {
   const sel = S.doc.selection;
-  if (sel) ctx.clip(sel.path, 'evenodd');
-  fn(ctx);
+  if (!sel) return after;
+  const a = cloneCanvas(after), ag = a.getContext('2d');
+  ag.globalCompositeOperation = 'destination-in';
+  ag.drawImage(sel.mask, -x, -y);
+  const b = cloneCanvas(before), bg = b.getContext('2d');
+  bg.globalCompositeOperation = 'destination-out';
+  bg.drawImage(sel.mask, -x, -y);
+  bg.globalCompositeOperation = 'lighter';
+  bg.drawImage(a, 0, 0);
+  return b;
+}
+
+// Kreslení do aktivní plochy vrstvy v souřadnicích dokumentu, omezené výběrem.
+// fn(ctx, isMask) – u masky kreslete odstíny šedi (černá skrývá, bílá odkrývá).
+export function withLayerCtx(layer, fn) {
+  const s = surf(layer), isMask = s !== layer;
+  editCtx(s);
+  const before = s.canvas, after = cloneCanvas(before), ctx = after.getContext('2d');
+  ctx.save();
+  ctx.translate(-s.x, -s.y);
+  fn(ctx, isMask);
   ctx.restore();
-  layer.text = null;
+  s.canvas = selBlend(before, after, s.x, s.y);
+  if (!isMask) layer.text = null;
 }
 
 // ---------- historie ----------
+function cloneLayer(l) {
+  return { ...l, text: l.text ? { ...l.text } : null, mask: l.mask ? { ...l.mask } : null, fx: l.fx ? JSON.parse(JSON.stringify(l.fx)) : null };
+}
 function snapshot(d) {
-  return {
-    w: d.w, h: d.h, activeId: d.activeId, selection: d.selection,
-    layers: d.layers.map(l => ({ ...l, text: l.text ? { ...l.text } : null })),
-  };
+  return { w: d.w, h: d.h, activeId: d.activeId, selection: d.selection, layers: d.layers.map(cloneLayer) };
 }
 
 export function commit(name) {
@@ -174,7 +205,7 @@ export function restore(i) {
   if (!d || i < 0 || i >= d.history.length) return;
   const s = d.history[i].snap;
   d.w = s.w; d.h = s.h; d.activeId = s.activeId; d.selection = s.selection;
-  d.layers = s.layers.map(l => ({ ...l, text: l.text ? { ...l.text } : null }));
+  d.layers = s.layers.map(cloneLayer);
   d.hIndex = i;
   d.dirty = true;
   S.preview = null;
@@ -183,6 +214,132 @@ export function restore(i) {
 }
 export function undo() { if (S.doc && S.doc.hIndex > 0) restore(S.doc.hIndex - 1); }
 export function redo() { if (S.doc && S.doc.hIndex < S.doc.history.length - 1) restore(S.doc.hIndex + 1); }
+
+// ---------- maska a styly vrstvy ----------
+// Maska je šedotónové plátno: bílá = viditelné, černá = skryté, průhledná místa = bílá.
+const alphaCache = new WeakMap();
+export function maskAlpha(mc) {
+  let a = alphaCache.get(mc);
+  if (a) return a;
+  a = makeCanvas(mc.width, mc.height);
+  const src = mc.getContext('2d').getImageData(0, 0, mc.width, mc.height), d = src.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const al = d[i + 3], lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    d[i + 3] = (lum * al) / 255 + (255 - al);
+    d[i] = d[i + 1] = d[i + 2] = 255;
+  }
+  a.getContext('2d').putImageData(src, 0, 0);
+  alphaCache.set(mc, a);
+  return a;
+}
+
+function applyMask(canvas, x, y, m) {
+  const am = makeCanvas(canvas.width, canvas.height), g = am.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, am.width, am.height);
+  g.globalCompositeOperation = 'destination-out';
+  g.fillRect(m.x - x, m.y - y, m.canvas.width, m.canvas.height);
+  g.globalCompositeOperation = 'source-over';
+  g.drawImage(maskAlpha(m.canvas), m.x - x, m.y - y);
+  const out = cloneCanvas(canvas), o = out.getContext('2d');
+  o.globalCompositeOperation = 'destination-in';
+  o.drawImage(am, 0, 0);
+  return out;
+}
+
+function tinted(canvas, color) {
+  const t = cloneCanvas(canvas), g = t.getContext('2d');
+  g.globalCompositeOperation = 'source-in';
+  g.fillStyle = color;
+  g.fillRect(0, 0, t.width, t.height);
+  return t;
+}
+
+let canvasFilter = null;
+function supportsCanvasFilter() {
+  if (canvasFilter !== null) return canvasFilter;
+  const c = makeCanvas(9, 9), g = c.getContext('2d');
+  canvasFilter = false;
+  if ('filter' in g) {
+    g.filter = 'blur(2px)';
+    g.fillRect(4, 4, 1, 1);
+    canvasFilter = g.getImageData(1, 4, 1, 1).data[3] > 0;
+  }
+  return canvasFilter;
+}
+
+// Rozostření plátna (zachová velikost); blurFn je záložní výpočet na CPU.
+export let blurFallback = null;
+export function setBlurFallback(fn) { blurFallback = fn; }
+export function blurCanvas(c, r) {
+  if (r <= 0) return c;
+  if (supportsCanvasFilter()) {
+    const o = makeCanvas(c.width, c.height), g = o.getContext('2d');
+    g.filter = `blur(${r / 2}px)`;
+    g.drawImage(c, 0, 0);
+    return o;
+  }
+  const img = c.getContext('2d').getImageData(0, 0, c.width, c.height);
+  blurFallback(img, { r });
+  const o = makeCanvas(c.width, c.height);
+  o.getContext('2d').putImageData(img, 0, 0);
+  return o;
+}
+
+export function defaultFx() {
+  return {
+    shadow: { on: false, color: '#000000', opacity: 50, angle: 135, distance: 10, size: 12 },
+    stroke: { on: false, color: '#000000', size: 3, opacity: 100 },
+  };
+}
+export const hasFx = l => !!(l.fx && (l.fx.shadow.on || l.fx.stroke.on));
+
+function applyFx(canvas, x, y, fx) {
+  const sh = fx.shadow, st = fx.stroke;
+  const dx = sh.on ? Math.round(-Math.cos(sh.angle * Math.PI / 180) * sh.distance) : 0;
+  const dy = sh.on ? Math.round(Math.sin(sh.angle * Math.PI / 180) * sh.distance) : 0;
+  const pad = Math.ceil(Math.max(sh.on ? Math.max(Math.abs(dx), Math.abs(dy)) + sh.size * 1.5 : 0, st.on ? st.size + 2 : 0)) + 2;
+  const out = makeCanvas(canvas.width + pad * 2, canvas.height + pad * 2), g = out.getContext('2d');
+  if (sh.on) {
+    let s = makeCanvas(out.width, out.height);
+    s.getContext('2d').drawImage(tinted(canvas, sh.color), pad, pad);
+    s = blurCanvas(s, sh.size);
+    g.globalAlpha = sh.opacity / 100;
+    g.drawImage(s, dx, dy);
+    g.globalAlpha = 1;
+  }
+  if (st.on && st.size > 0) {
+    const sil = tinted(canvas, st.color), ring = makeCanvas(out.width, out.height), rg = ring.getContext('2d');
+    for (const f of [1, 0.66, 0.33]) {
+      const r = st.size * f, n = Math.max(8, Math.ceil(2 * Math.PI * r));
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2;
+        rg.drawImage(sil, pad + Math.cos(a) * r, pad + Math.sin(a) * r);
+      }
+    }
+    g.globalAlpha = st.opacity / 100;
+    g.drawImage(ring, 0, 0);
+    g.globalAlpha = 1;
+  }
+  g.drawImage(canvas, pad, pad);
+  return { canvas: out, x: x - pad, y: y - pad };
+}
+
+// Výsledný vzhled vrstvy (pixely → maska → styly). Mezipaměť podle identity pláten.
+const renderCache = new WeakMap();
+export function layerRender(l, noCache) {
+  const m = l.mask && l.mask.enabled ? l.mask : null, fx = hasFx(l) ? l.fx : null;
+  if (!m && !fx) return { canvas: l.canvas, x: l.x, y: l.y };
+  const key = `${l.x},${l.y}|${m ? `${m.x},${m.y}` : ''}|${fx ? JSON.stringify(fx) : ''}`;
+  if (!noCache) {
+    const c = renderCache.get(l.canvas);
+    if (c && c.key === key && c.mask === (m && m.canvas)) return c.out;
+  }
+  let out = { canvas: m ? applyMask(l.canvas, l.x, l.y, m) : l.canvas, x: l.x, y: l.y };
+  if (fx) out = applyFx(out.canvas, out.x, out.y, fx);
+  if (!noCache) renderCache.set(l.canvas, { key, mask: m && m.canvas, out });
+  return out;
+}
 
 // ---------- vykreslování ----------
 let view, vctx, comp, cctx, raf = 0, antOffset = 0, checker = null;
@@ -213,8 +370,18 @@ export function drawLayers(ctx, d, usePreview) {
     if (!l.visible) continue;
     ctx.globalAlpha = l.opacity;
     ctx.globalCompositeOperation = l.blend;
-    if (usePreview && S.preview && S.preview.layerId === l.id) S.preview.draw(ctx, l);
-    else ctx.drawImage(l.canvas, l.x, l.y);
+    const p = usePreview && S.preview && S.preview.layerId === l.id ? S.preview : null;
+    if (p && p.draw) p.draw(ctx, l);
+    else {
+      let r;
+      if (p && p.surface) {
+        const s = p.surface(), tmp = { ...l };
+        if (p.target === 'mask') tmp.mask = { ...l.mask, canvas: s.canvas, x: s.x, y: s.y };
+        else { tmp.canvas = s.canvas; tmp.x = s.x; tmp.y = s.y; }
+        r = layerRender(tmp, true);
+      } else r = layerRender(l);
+      ctx.drawImage(r.canvas, r.x, r.y);
+    }
   }
   ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = 'source-over';
@@ -248,7 +415,7 @@ function draw() {
   vctx.setTransform(1, 0, 0, 1, 0, 0);
   vctx.clearRect(0, 0, W, H);
   const d = S.doc;
-  if (!d) return;
+  if (!d) { S.afterDraw && S.afterDraw(); return; }
 
   if (comp.width !== W || comp.height !== H) { comp.width = W; comp.height = H; }
   cctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -287,7 +454,20 @@ function draw() {
     vctx.stroke(d.selection.path);
     vctx.restore();
   }
+  if (S.showGuides && d.guides.length) {
+    vctx.save();
+    vctx.strokeStyle = '#00d8ff';
+    vctx.lineWidth = 1;
+    for (const g of d.guides) {
+      vctx.beginPath();
+      if (g.axis === 'x') { const sx = Math.round(g.pos * d.zoom + d.panX) + 0.5; vctx.moveTo(sx, 0); vctx.lineTo(sx, h); }
+      else { const sy = Math.round(g.pos * d.zoom + d.panY) + 0.5; vctx.moveTo(0, sy); vctx.lineTo(w, sy); }
+      vctx.stroke();
+    }
+    vctx.restore();
+  }
   if (S.overlay) { vctx.save(); S.overlay(vctx); vctx.restore(); }
+  S.afterDraw && S.afterDraw();
 }
 
 // ---------- pohled ----------

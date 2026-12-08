@@ -1,11 +1,13 @@
 import { S, initView } from './core.js';
 import { initTools } from './tools.js';
+import { initRulers } from './rulers.js';
 import { initUI } from './ui.js';
 import * as ops from './ops.js';
 
 const view = document.getElementById('view');
 initView(view);
 initTools(view);
+initRulers(view);
 initUI();
 
 // Soubory otevřené přes „Otevřít v aplikaci“ u nainstalované PWA.

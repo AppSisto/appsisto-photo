@@ -20,7 +20,8 @@
         "image/png": [".png"],
         "image/jpeg": [".jpg", ".jpeg"],
         "image/webp": [".webp"],
-        "image/gif": [".gif"]
+        "image/gif": [".gif"],
+        "image/vnd.adobe.photoshop": [".psd"]
       }
     }
   ]

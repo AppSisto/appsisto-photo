@@ -1,8 +1,11 @@
-// Operace nad dokumentem: vrstvy, výběr, geometrie obrazu, filtry, schránka, soubory.
+// Operace nad dokumentem: vrstvy, masky, výběr, geometrie obrazu, filtry, schránka, soubory.
 import {
-  S, makeCanvas, cloneCanvas, newLayer, createDoc, addDoc, activeLayer, insertLayer,
-  editCtx, withLayerCtx, commit, flatten, toast, emitAll, render,
+  S, makeCanvas, cloneCanvas, newLayer, createDoc, addDoc, activeLayer, insertLayer, surf,
+  editCtx, withLayerCtx, selBlend, commit, flatten, toast, emitAll, render, layerRender, grayHex,
+  setBlurFallback, defaultFx,
 } from './core.js';
+import * as sel from './select.js';
+import * as psd from './psd.js';
 
 // ---------- vrstvy ----------
 export function addLayer() {
@@ -22,28 +25,60 @@ export function deleteLayer() {
   commit('Odstranit vrstvu');
 }
 
+function copyLayer(l, name) {
+  return {
+    ...newLayer(name, 1, 1), canvas: l.canvas, x: l.x, y: l.y, opacity: l.opacity, blend: l.blend,
+    text: l.text ? { ...l.text } : null, mask: l.mask ? { ...l.mask } : null, fx: l.fx ? JSON.parse(JSON.stringify(l.fx)) : null,
+  };
+}
+
 export function duplicateLayer() {
   const l = activeLayer();
   if (!l) return;
-  const n = { ...newLayer(l.name + ' kopie', 1, 1), canvas: l.canvas, x: l.x, y: l.y, opacity: l.opacity, blend: l.blend, text: l.text ? { ...l.text } : null };
-  insertLayer(n);
+  insertLayer(copyLayer(l, l.name + ' kopie'));
   commit('Duplikovat vrstvu');
+}
+
+// Ctrl+J / Ctrl+Shift+J: s výběrem zkopíruje (vyjme) vybrané pixely do nové vrstvy, bez výběru duplikuje.
+export function layerViaCopy(cut) {
+  const d = S.doc, l = activeLayer();
+  if (!l) return;
+  if (!d.selection) { if (!cut) duplicateLayer(); return; }
+  const b = clipBounds(d.selection.bounds);
+  if (!b) return;
+  const c = makeCanvas(b.w, b.h), g = c.getContext('2d');
+  g.drawImage(l.canvas, l.x - b.x, l.y - b.y);
+  g.globalCompositeOperation = 'destination-in';
+  g.drawImage(d.selection.mask, -b.x, -b.y);
+  if (cut) {
+    const s = { canvas: l.canvas, x: l.x, y: l.y };
+    const ctx = editCtx(s);
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.drawImage(d.selection.mask, -s.x, -s.y);
+    l.canvas = s.canvas; l.x = s.x; l.y = s.y; l.text = null;
+  }
+  const n = newLayer(`Vrstva ${d.counter++}`, 1, 1);
+  n.canvas = c; n.x = b.x; n.y = b.y;
+  insertLayer(n);
+  d.selection = null;
+  commit(cut ? 'Vrstva vyjmutím' : 'Vrstva kopírováním');
 }
 
 export function mergeDown() {
   const d = S.doc, i = d.layers.findIndex(l => l.id === d.activeId);
   if (i < 1) return toast('Pod vrstvou není žádná další vrstva');
   const up = d.layers[i], lo = d.layers[i - 1];
-  const x0 = Math.min(up.x, lo.x), y0 = Math.min(up.y, lo.y);
-  const x1 = Math.max(up.x + up.canvas.width, lo.x + lo.canvas.width);
-  const y1 = Math.max(up.y + up.canvas.height, lo.y + lo.canvas.height);
+  const ru = layerRender(up), rl = layerRender(lo);
+  const x0 = Math.min(ru.x, rl.x), y0 = Math.min(ru.y, rl.y);
+  const x1 = Math.max(ru.x + ru.canvas.width, rl.x + rl.canvas.width);
+  const y1 = Math.max(ru.y + ru.canvas.height, rl.y + rl.canvas.height);
   const c = makeCanvas(x1 - x0, y1 - y0), ctx = c.getContext('2d');
-  ctx.drawImage(lo.canvas, lo.x - x0, lo.y - y0);
+  ctx.drawImage(rl.canvas, rl.x - x0, rl.y - y0);
   if (up.visible) {
     ctx.globalAlpha = up.opacity; ctx.globalCompositeOperation = up.blend;
-    ctx.drawImage(up.canvas, up.x - x0, up.y - y0);
+    ctx.drawImage(ru.canvas, ru.x - x0, ru.y - y0);
   }
-  lo.canvas = c; lo.x = x0; lo.y = y0; lo.text = null;
+  lo.canvas = c; lo.x = x0; lo.y = y0; lo.text = null; lo.mask = null; lo.fx = null; lo.editMask = false;
   d.layers.splice(i, 1);
   d.activeId = lo.id;
   commit('Sloučit dolů');
@@ -74,27 +109,76 @@ export function shiftLayer(dir) {
   commit('Pořadí vrstev');
 }
 
+// ---------- masky a styly vrstev ----------
+export function addMask(hideAll) {
+  const d = S.doc, l = activeLayer();
+  if (!l) return;
+  if (l.mask) { l.editMask = true; emitAll(); return toast('Vrstva už masku má'); }
+  const c = makeCanvas(d.w, d.h), g = c.getContext('2d');
+  g.fillStyle = hideAll || d.selection ? '#000000' : '#ffffff';
+  g.fillRect(0, 0, d.w, d.h);
+  if (d.selection && !hideAll) {
+    const w = makeCanvas(d.w, d.h), wg = w.getContext('2d');
+    wg.fillStyle = '#ffffff'; wg.fillRect(0, 0, d.w, d.h);
+    wg.globalCompositeOperation = 'destination-in';
+    wg.drawImage(d.selection.mask, 0, 0);
+    g.drawImage(w, 0, 0);
+  }
+  l.mask = { canvas: c, x: 0, y: 0, enabled: true };
+  l.editMask = true;
+  d.selection = null;
+  commit('Přidat masku vrstvy');
+  toast('Kreslete do masky: černá skryje, bílá odkryje, šedá zprůhlední');
+}
+
+export function deleteMask(apply) {
+  const l = activeLayer();
+  if (!l || !l.mask) return toast('Vrstva nemá masku');
+  if (apply) {
+    const r = layerRender({ ...l, fx: null, mask: { ...l.mask, enabled: true } }, true);
+    l.canvas = r.canvas; l.x = r.x; l.y = r.y; l.text = null;
+  }
+  l.mask = null;
+  l.editMask = false;
+  commit(apply ? 'Použít masku vrstvy' : 'Odstranit masku vrstvy');
+}
+
+export function toggleMask() {
+  const l = activeLayer();
+  if (!l || !l.mask) return;
+  l.mask.enabled = !l.mask.enabled;
+  commit(l.mask.enabled ? 'Zapnout masku' : 'Vypnout masku');
+}
+
+export function setFx(l, fx, label = 'Styl vrstvy') {
+  l.fx = fx;
+  commit(label);
+}
+export { defaultFx };
+
 // ---------- výplň ----------
 export function fill(color) {
   const l = activeLayer(), d = S.doc;
   if (!l) return;
-  withLayerCtx(l, ctx => { ctx.fillStyle = color; ctx.fillRect(0, 0, d.w, d.h); });
+  withLayerCtx(l, (ctx, isMask) => { ctx.fillStyle = isMask ? grayHex(color) : color; ctx.fillRect(0, 0, d.w, d.h); });
   commit('Výplň');
 }
 
 export function clearSelection() {
   const l = activeLayer(), d = S.doc;
-  if (!l) return;
-  if (!d.selection) return deleteLayer();
-  withLayerCtx(l, ctx => { ctx.globalCompositeOperation = 'destination-out'; ctx.fillRect(0, 0, d.w, d.h); });
+  if (!l || !d.selection) return;
+  withLayerCtx(l, (ctx, isMask) => {
+    if (isMask) ctx.fillStyle = '#000000';
+    else ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillRect(0, 0, d.w, d.h);
+  });
   commit('Vymazat');
 }
 
 // ---------- výběr ----------
 export function selectAll() {
-  const d = S.doc, p = new Path2D();
-  p.rect(0, 0, d.w, d.h);
-  d.selection = { path: p, bounds: { x: 0, y: 0, w: d.w, h: d.h } };
+  const d = S.doc;
+  d.selection = sel.selectRect(0, 0, d.w, d.h);
   commit('Vybrat vše');
 }
 export function deselect() {
@@ -104,49 +188,75 @@ export function deselect() {
 }
 export function invertSelection() {
   const d = S.doc;
-  if (!d.selection) return selectAll();
-  const p = new Path2D();
-  p.rect(0, 0, d.w, d.h);
-  p.addPath(d.selection.path);
-  d.selection = { path: p, bounds: { x: 0, y: 0, w: d.w, h: d.h } };
+  d.selection = sel.makeSelection(sel.invertMask(d.selection));
   commit('Doplněk výběru');
+}
+export function featherSelection(r) {
+  const d = S.doc;
+  if (!d.selection) return toast('Nejdřív vytvořte výběr');
+  d.selection = sel.makeSelection(sel.featherMask(d.selection.mask, r));
+  commit('Prolnutí výběru');
+}
+export function selectLayerPixels(l, mode = 'new') {
+  const d = S.doc;
+  const m = sel.maskFromCanvas(l.canvas, l.x, l.y);
+  d.selection = sel.combine(d.selection, m, mode);
+  if (!d.selection) toast('Vrstva je prázdná');
+  commit('Výběr obsahu vrstvy');
 }
 
 // ---------- geometrie obrazu ----------
+function shiftAll(dx, dy) {
+  S.doc.layers.forEach(l => { l.x += dx; l.y += dy; if (l.mask) { l.mask.x += dx; l.mask.y += dy; } });
+}
+
 export function crop(x, y, w, h) {
   const d = S.doc;
-  d.layers.forEach(l => { l.x -= x; l.y -= y; });
+  shiftAll(-x, -y);
+  d.guides = d.guides.map(g => ({ ...g, pos: g.pos - (g.axis === 'x' ? x : y) }));
   d.panX += x * d.zoom; d.panY += y * d.zoom;
   d.w = w; d.h = h; d.selection = null;
   commit('Oříznout');
 }
 
+function clipBounds(b) {
+  const d = S.doc, x = Math.max(0, b.x), y = Math.max(0, b.y);
+  const w = Math.min(d.w, b.x + b.w) - x, h = Math.min(d.h, b.y + b.h) - y;
+  return w < 1 || h < 1 ? null : { x, y, w, h };
+}
+
 export function cropToSelection() {
   const d = S.doc;
   if (!d.selection) return toast('Nejdřív vytvořte výběr');
-  const b = d.selection.bounds;
-  const x = Math.max(0, b.x), y = Math.max(0, b.y);
-  const w = Math.min(d.w, b.x + b.w) - x, h = Math.min(d.h, b.y + b.h) - y;
-  if (w < 1 || h < 1) return;
-  crop(x, y, w, h);
+  const b = clipBounds(d.selection.bounds);
+  if (b) crop(b.x, b.y, b.w, b.h);
 }
 
-function mapLayers(fn) {
-  S.doc.layers.forEach(l => {
-    const r = fn(l, l.canvas.width, l.canvas.height);
-    const c = makeCanvas(r.w, r.h), ctx = c.getContext('2d');
-    ctx.imageSmoothingQuality = 'high';
-    r.draw(ctx);
-    l.canvas = c; l.x = r.x; l.y = r.y; l.text = null;
-  });
+export function trim() {
+  const b = contentBounds(flatten(S.doc));
+  if (!b) return toast('Obrázek je celý průhledný');
+  if (b.w === S.doc.w && b.h === S.doc.h) return toast('Obrázek nemá průhledné okraje');
+  crop(b.x, b.y, b.w, b.h);
+}
+
+function mapOne(s, fn) {
+  const r = fn(s, s.canvas.width, s.canvas.height);
+  const c = makeCanvas(r.w, r.h), ctx = c.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  r.draw(ctx);
+  s.canvas = c; s.x = r.x; s.y = r.y;
+}
+function mapSurfaces(fn) {
+  S.doc.layers.forEach(l => { mapOne(l, fn); if (l.mask) mapOne(l.mask, fn); l.text = null; });
   S.doc.selection = null;
+  S.doc.guides = [];
 }
 
 export function resizeImage(nw, nh) {
   const d = S.doc, sx = nw / d.w, sy = nh / d.h;
-  mapLayers((l, cw, ch) => {
+  mapSurfaces((s, cw, ch) => {
     const w = Math.max(1, Math.round(cw * sx)), h = Math.max(1, Math.round(ch * sy));
-    return { w, h, x: Math.round(l.x * sx), y: Math.round(l.y * sy), draw: ctx => ctx.drawImage(l.canvas, 0, 0, w, h) };
+    return { w, h, x: Math.round(s.x * sx), y: Math.round(s.y * sy), draw: ctx => ctx.drawImage(s.canvas, 0, 0, w, h) };
   });
   d.w = nw; d.h = nh;
   commit('Velikost obrazu');
@@ -155,17 +265,17 @@ export function resizeImage(nw, nh) {
 export function resizeCanvas(nw, nh, ax, ay) {
   const d = S.doc;
   const dx = Math.round((nw - d.w) * ax), dy = Math.round((nh - d.h) * ay);
-  d.layers.forEach(l => { l.x += dx; l.y += dy; });
-  d.w = nw; d.h = nh; d.selection = null;
+  shiftAll(dx, dy);
+  d.w = nw; d.h = nh; d.selection = null; d.guides = [];
   commit('Velikost plátna');
 }
 
 export function rotateDoc(deg) {
   const d = S.doc, W = d.w, H = d.h;
-  mapLayers((l, cw, ch) => {
-    if (deg === 90) return { w: ch, h: cw, x: H - (l.y + ch), y: l.x, draw: c => { c.translate(ch, 0); c.rotate(Math.PI / 2); c.drawImage(l.canvas, 0, 0); } };
-    if (deg === -90) return { w: ch, h: cw, x: l.y, y: W - (l.x + cw), draw: c => { c.translate(0, cw); c.rotate(-Math.PI / 2); c.drawImage(l.canvas, 0, 0); } };
-    return { w: cw, h: ch, x: W - (l.x + cw), y: H - (l.y + ch), draw: c => { c.translate(cw, ch); c.rotate(Math.PI); c.drawImage(l.canvas, 0, 0); } };
+  mapSurfaces((s, cw, ch) => {
+    if (deg === 90) return { w: ch, h: cw, x: H - (s.y + ch), y: s.x, draw: c => { c.translate(ch, 0); c.rotate(Math.PI / 2); c.drawImage(s.canvas, 0, 0); } };
+    if (deg === -90) return { w: ch, h: cw, x: s.y, y: W - (s.x + cw), draw: c => { c.translate(0, cw); c.rotate(-Math.PI / 2); c.drawImage(s.canvas, 0, 0); } };
+    return { w: cw, h: ch, x: W - (s.x + cw), y: H - (s.y + ch), draw: c => { c.translate(cw, ch); c.rotate(Math.PI); c.drawImage(s.canvas, 0, 0); } };
   });
   if (deg !== 180) { d.w = H; d.h = W; }
   commit(deg === 180 ? 'Otočit o 180°' : deg === 90 ? 'Otočit o 90° doprava' : 'Otočit o 90° doleva');
@@ -173,20 +283,26 @@ export function rotateDoc(deg) {
 
 export function flipDoc(dir) {
   const d = S.doc;
-  mapLayers((l, cw, ch) => dir === 'h'
-    ? { w: cw, h: ch, x: d.w - (l.x + cw), y: l.y, draw: c => { c.translate(cw, 0); c.scale(-1, 1); c.drawImage(l.canvas, 0, 0); } }
-    : { w: cw, h: ch, x: l.x, y: d.h - (l.y + ch), draw: c => { c.translate(0, ch); c.scale(1, -1); c.drawImage(l.canvas, 0, 0); } });
+  mapSurfaces((s, cw, ch) => dir === 'h'
+    ? { w: cw, h: ch, x: d.w - (s.x + cw), y: s.y, draw: c => { c.translate(cw, 0); c.scale(-1, 1); c.drawImage(s.canvas, 0, 0); } }
+    : { w: cw, h: ch, x: s.x, y: d.h - (s.y + ch), draw: c => { c.translate(0, ch); c.scale(1, -1); c.drawImage(s.canvas, 0, 0); } });
   commit(dir === 'h' ? 'Převrátit plátno vodorovně' : 'Převrátit plátno svisle');
 }
 
+// Převrátí vrstvu kolem jejího středu (i s maskou); při úpravě masky jen masku.
 export function flipLayer(dir) {
   const l = activeLayer();
   if (!l) return;
-  const cw = l.canvas.width, ch = l.canvas.height;
-  const c = makeCanvas(cw, ch), ctx = c.getContext('2d');
-  if (dir === 'h') { ctx.translate(cw, 0); ctx.scale(-1, 1); } else { ctx.translate(0, ch); ctx.scale(1, -1); }
-  ctx.drawImage(l.canvas, 0, 0);
-  l.canvas = c; l.text = null;
+  const flip = (s, cx, cy) => {
+    const cw = s.canvas.width, ch = s.canvas.height, c = makeCanvas(cw, ch), ctx = c.getContext('2d');
+    if (dir === 'h') { ctx.translate(cw, 0); ctx.scale(-1, 1); s.x = Math.round(2 * cx - (s.x + cw)); }
+    else { ctx.translate(0, ch); ctx.scale(1, -1); s.y = Math.round(2 * cy - (s.y + ch)); }
+    ctx.drawImage(s.canvas, 0, 0);
+    s.canvas = c;
+  };
+  const s = surf(l), cx = s.x + s.canvas.width / 2, cy = s.y + s.canvas.height / 2;
+  flip(s, cx, cy);
+  if (s === l) { l.text = null; if (l.mask) flip(l.mask, cx, cy); }
   commit(dir === 'h' ? 'Převrátit vodorovně' : 'Převrátit svisle');
 }
 
@@ -208,22 +324,21 @@ export function contentBounds(canvas) {
 }
 
 // ---------- filtry a přizpůsobení ----------
+// Pixely aktivní plochy (u masky podložené bílou, protože průhledná místa masky znamenají bílou).
 export function readPixels(l) {
-  return l.canvas.getContext('2d').getImageData(0, 0, l.canvas.width, l.canvas.height);
+  const s = surf(l);
+  if (s === l) return s.canvas.getContext('2d').getImageData(0, 0, s.canvas.width, s.canvas.height);
+  const c = makeCanvas(s.canvas.width, s.canvas.height), g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(s.canvas, 0, 0);
+  return g.getImageData(0, 0, c.width, c.height);
 }
 
-// Z upravených pixelů udělá plátno vrstvy (mimo výběr zůstane původní obraz).
+// Z upravených pixelů udělá nové plátno plochy (mimo výběr zůstane původní obraz).
 export function filtered(l, img) {
-  const t = makeCanvas(img.width, img.height);
+  const s = surf(l), t = makeCanvas(img.width, img.height);
   t.getContext('2d').putImageData(img, 0, 0);
-  const sel = S.doc.selection;
-  if (!sel) return t;
-  const c = cloneCanvas(l.canvas), ctx = c.getContext('2d');
-  ctx.translate(-l.x, -l.y);
-  ctx.clip(sel.path, 'evenodd');
-  ctx.globalCompositeOperation = 'copy';
-  ctx.drawImage(t, l.x, l.y);
-  return c;
+  return selBlend(s.canvas, t, s.x, s.y);
 }
 
 export function applyFilter(fn, label, params) {
@@ -231,10 +346,13 @@ export function applyFilter(fn, label, params) {
   if (!l) return;
   const img = readPixels(l);
   fn(img, params);
-  l.canvas = filtered(l, img);
-  l.text = null;
+  const s = surf(l);
+  s.canvas = filtered(l, img);
+  if (s === l) l.text = null;
   commit(label);
 }
+
+const lum = (d, i) => 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
 
 export function fxInvert(img) {
   const d = img.data;
@@ -243,18 +361,62 @@ export function fxInvert(img) {
 
 export function fxDesaturate(img) {
   const d = img.data;
+  for (let i = 0; i < d.length; i += 4) d[i] = d[i + 1] = d[i + 2] = lum(d, i);
+}
+
+export function fxSepia(img) {
+  const d = img.data;
   for (let i = 0; i < d.length; i += 4) {
-    const v = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    d[i] = d[i + 1] = d[i + 2] = v;
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    d[i] = 0.393 * r + 0.769 * g + 0.189 * b;
+    d[i + 1] = 0.349 * r + 0.686 * g + 0.168 * b;
+    d[i + 2] = 0.272 * r + 0.534 * g + 0.131 * b;
   }
+}
+
+function applyLut(img, lr, lg = lr, lb = lr) {
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) { d[i] = lr[d[i]]; d[i + 1] = lg[d[i + 1]]; d[i + 2] = lb[d[i + 2]]; }
 }
 
 export function fxBrightnessContrast(img, { b, c }) {
   const C = c * 2.55, f = (259 * (C + 255)) / (255 * (259 - C));
   const lut = new Uint8ClampedArray(256);
   for (let i = 0; i < 256; i++) lut[i] = f * (i - 128) + 128 + b * 2.55;
-  const d = img.data;
-  for (let i = 0; i < d.length; i += 4) { d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]]; }
+  applyLut(img, lut);
+}
+
+function levelsLut(inB, inW, gamma, outB, outW) {
+  const lut = new Uint8ClampedArray(256), span = Math.max(1, inW - inB);
+  for (let i = 0; i < 256; i++) {
+    const t = Math.min(1, Math.max(0, (i - inB) / span));
+    lut[i] = outB + (outW - outB) * Math.pow(t, 1 / gamma);
+  }
+  return lut;
+}
+
+export function fxLevels(img, { inB, gamma, inW, outB, outW }) {
+  applyLut(img, levelsLut(inB, inW, Math.max(0.1, gamma), outB, outW));
+}
+
+// Automatické tóny: každý kanál roztáhne tak, aby 0,5 % nejtmavších a nejsvětlejších pixelů bylo černých/bílých.
+export function fxAutoTone(img) {
+  const d = img.data, hist = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+  let n = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    if (d[i + 3] < 8) continue;
+    hist[0][d[i]]++; hist[1][d[i + 1]]++; hist[2][d[i + 2]]++; n++;
+  }
+  if (!n) return;
+  const cut = n * 0.005;
+  const luts = hist.map(h => {
+    let lo = 0, hi = 255, acc = 0;
+    while (lo < 255 && (acc += h[lo]) <= cut) lo++;
+    acc = 0;
+    while (hi > 0 && (acc += h[hi]) <= cut) hi--;
+    return hi > lo ? levelsLut(lo, hi, 1, 0, 255) : levelsLut(0, 255, 1, 0, 255);
+  });
+  applyLut(img, ...luts);
 }
 
 function hue2rgb(p, q, t) {
@@ -290,6 +452,14 @@ export function fxHueSat(img, { h, s, l }) {
   }
 }
 
+// Teplota (modrá ↔ oranžová) a nádech (zelená ↔ purpurová).
+export function fxTemperature(img, { t, tint }) {
+  const d = img.data, k = t * 0.6, m = tint * 0.6;
+  for (let i = 0; i < d.length; i += 4) {
+    d[i] += k + m * 0.5; d[i + 1] -= m; d[i + 2] += -k + m * 0.5;
+  }
+}
+
 function blurPass(src, dst, w, h, r, horizontal) {
   const n = horizontal ? w : h, m = horizontal ? h : w;
   const step = horizontal ? 1 : w, lstep = horizontal ? w : 1, win = 2 * r + 1;
@@ -308,7 +478,7 @@ function blurChannel(a, b, w, h, r) {
   for (let k = 0; k < 3; k++) { blurPass(a, b, w, h, r, true); blurPass(b, a, w, h, r, false); }
 }
 
-// Gaussovské rozostření (3× box blur) s přednásobenou alfou, okraje se neprůhlední.
+// Gaussovské rozostření (3× box blur) s přednásobenou alfou.
 export function fxBlur(img, { r }) {
   const d = img.data, w = img.width, h = img.height, n = w * h;
   const rr = Math.max(1, Math.round(r / 2));
@@ -323,6 +493,7 @@ export function fxBlur(img, { r }) {
   }
   for (let i = 0; i < n; i++) d[i * 4 + 3] = A[i];
 }
+setBlurFallback(fxBlur);
 
 export function fxSharpen(img, { a }) {
   const d = img.data, w = img.width, h = img.height, k = a / 100;
@@ -337,20 +508,65 @@ export function fxSharpen(img, { a }) {
   }
 }
 
+export function fxEmboss(img) {
+  const d = img.data, w = img.width, h = img.height, s = new Uint8ClampedArray(d);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = (y * w + x) * 4, a = i - w * 4 - 4, b = i + w * 4 + 4;
+      const v = 128 + (lum(s, b) - lum(s, a)) * 1.5;
+      d[i] = d[i + 1] = d[i + 2] = v;
+    }
+  }
+}
+
+export function fxNoise(img, { amount, mono }) {
+  const d = img.data, k = amount * 2.55;
+  for (let i = 0; i < d.length; i += 4) {
+    if (mono) { const n = (Math.random() - 0.5) * k; d[i] += n; d[i + 1] += n; d[i + 2] += n; }
+    else { d[i] += (Math.random() - 0.5) * k; d[i + 1] += (Math.random() - 0.5) * k; d[i + 2] += (Math.random() - 0.5) * k; }
+  }
+}
+
+export function fxPixelate(img, { size }) {
+  const d = img.data, w = img.width, h = img.height, s = Math.max(2, Math.round(size));
+  for (let by = 0; by < h; by += s) {
+    for (let bx = 0; bx < w; bx += s) {
+      const ex = Math.min(w, bx + s), ey = Math.min(h, by + s);
+      let r = 0, g = 0, b = 0, a = 0, n = 0;
+      for (let y = by; y < ey; y++) for (let x = bx; x < ex; x++) {
+        const i = (y * w + x) * 4; r += d[i]; g += d[i + 1]; b += d[i + 2]; a += d[i + 3]; n++;
+      }
+      r /= n; g /= n; b /= n; a /= n;
+      for (let y = by; y < ey; y++) for (let x = bx; x < ex; x++) {
+        const i = (y * w + x) * 4; d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = a;
+      }
+    }
+  }
+}
+
+export function fxVignette(img, { amount, size }) {
+  const d = img.data, w = img.width, h = img.height, cx = w / 2, cy = h / 2;
+  const maxR = Math.hypot(cx, cy), inner = maxR * (size / 100), k = amount / 100;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const r = Math.hypot(x - cx, y - cy);
+      if (r <= inner) continue;
+      const t = Math.min(1, (r - inner) / Math.max(1, maxR - inner)), f = 1 - k * t * t;
+      const i = (y * w + x) * 4;
+      d[i] *= f; d[i + 1] *= f; d[i + 2] *= f;
+    }
+  }
+}
+
 // ---------- schránka ----------
 export function copy(cut) {
   const d = S.doc, l = activeLayer();
   if (!l) return;
-  let b = { x: 0, y: 0, w: d.w, h: d.h };
-  if (d.selection) {
-    const s = d.selection.bounds, x = Math.max(0, s.x), y = Math.max(0, s.y);
-    b = { x, y, w: Math.min(d.w, s.x + s.w) - x, h: Math.min(d.h, s.y + s.h) - y };
-  }
-  if (b.w < 1 || b.h < 1) return;
+  const b = d.selection ? clipBounds(d.selection.bounds) : { x: 0, y: 0, w: d.w, h: d.h };
+  if (!b) return;
   const c = makeCanvas(b.w, b.h), ctx = c.getContext('2d');
-  ctx.translate(-b.x, -b.y);
-  if (d.selection) ctx.clip(d.selection.path, 'evenodd');
-  ctx.drawImage(l.canvas, l.x, l.y);
+  ctx.drawImage(l.canvas, l.x - b.x, l.y - b.y);
+  if (d.selection) { ctx.globalCompositeOperation = 'destination-in'; ctx.drawImage(d.selection.mask, -b.x, -b.y); }
   S.clipboard = { canvas: c, x: b.x, y: b.y };
   try {
     c.toBlob(blob => {
@@ -360,7 +576,11 @@ export function copy(cut) {
     });
   } catch { /* systémová schránka není dostupná */ }
   if (cut) {
-    withLayerCtx(l, x => { x.globalCompositeOperation = 'destination-out'; x.fillRect(0, 0, d.w, d.h); });
+    const s = { canvas: l.canvas, x: l.x, y: l.y }, g = editCtx(s);
+    g.globalCompositeOperation = 'destination-out';
+    if (d.selection) g.drawImage(d.selection.mask, -s.x, -s.y);
+    else g.fillRect(-s.x, -s.y, d.w, d.h);
+    l.canvas = s.canvas; l.x = s.x; l.y = s.y; l.text = null;
     commit('Vyjmout');
   } else toast('Zkopírováno');
 }
@@ -427,6 +647,13 @@ export async function openFiles(files, place = false) {
   for (const f of files) {
     try {
       if (/\.asphoto$/i.test(f.name)) { await loadProject(f); continue; }
+      if (/\.psd$/i.test(f.name)) {
+        toast(`Otevírám ${f.name}…`);
+        const d = await psd.readPsdFile(f, baseName(f.name));
+        addDoc(d, 'Otevřít PSD');
+        d.dirty = false;
+        continue;
+      }
       const bmp = await createImageBitmap(f);
       if (place && S.doc) placeBitmap(bmp, baseName(f.name));
       else openBitmap(bmp, baseName(f.name));
@@ -462,6 +689,7 @@ const FORMATS = {
   jpeg: { mime: 'image/jpeg', ext: '.jpg', label: 'Obrázek JPEG' },
   webp: { mime: 'image/webp', ext: '.webp', label: 'Obrázek WebP' },
   pdf: { mime: 'application/pdf', ext: '.pdf', label: 'Dokument PDF' },
+  psd: { mime: 'image/vnd.adobe.photoshop', ext: '.psd', label: 'Photoshop PSD' },
 };
 
 // Jednostránkové PDF s obrázkem přes celou stránku (JPEG uvnitř, 96 px = 1 palec).
@@ -488,15 +716,27 @@ async function pdfBlob(canvas, quality) {
   return new Blob(parts, { type: 'application/pdf' });
 }
 
-export async function imageBlob(fmt, quality) {
-  const c = flatten(S.doc, fmt === 'jpeg' || fmt === 'pdf' ? '#ffffff' : null);
+// Výsledný obrázek dokumentu, volitelně zmenšený na šířku `width` (Uložit pro web).
+function exportCanvas(fmt, width) {
+  const d = S.doc, c = flatten(d, fmt === 'jpeg' || fmt === 'pdf' ? '#ffffff' : null);
+  if (!width || width >= d.w) return c;
+  const h = Math.max(1, Math.round(d.h * width / d.w)), o = makeCanvas(width, h), g = o.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(c, 0, 0, width, h);
+  return o;
+}
+
+export async function imageBlob(fmt, quality, width) {
+  if (fmt === 'psd') return psd.psdBlob(S.doc);
+  const c = exportCanvas(fmt, width);
   if (fmt === 'pdf') return pdfBlob(c, quality);
   return new Promise(r => c.toBlob(r, FORMATS[fmt].mime, quality));
 }
 
-export async function exportImage(fmt, quality) {
+export async function exportImage(fmt, quality, width) {
   const d = S.doc, f = FORMATS[fmt];
-  const blob = await imageBlob(fmt, quality);
+  let blob;
+  try { blob = await imageBlob(fmt, quality, width); } catch (e) { console.error(e); }
   if (!blob) return toast('Uložení se nezdařilo');
   if (await saveBlob(blob, d.name + f.ext, f.label, f.mime, f.ext)) {
     d.dirty = false;
@@ -508,10 +748,11 @@ export async function exportImage(fmt, quality) {
 export async function saveProject() {
   const d = S.doc;
   const data = {
-    app: 'appsisto-photo', v: 1, name: d.name, w: d.w, h: d.h, counter: d.counter,
+    app: 'appsisto-photo', v: 2, name: d.name, w: d.w, h: d.h, counter: d.counter, guides: d.guides,
     layers: d.layers.map(l => ({
-      name: l.name, x: l.x, y: l.y, opacity: l.opacity, blend: l.blend, visible: l.visible, text: l.text,
+      name: l.name, x: l.x, y: l.y, opacity: l.opacity, blend: l.blend, visible: l.visible, text: l.text, fx: l.fx,
       active: l.id === d.activeId, data: l.canvas.toDataURL('image/png'),
+      mask: l.mask ? { x: l.mask.x, y: l.mask.y, enabled: l.mask.enabled, data: l.mask.canvas.toDataURL('image/png') } : null,
     })),
   };
   const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
@@ -522,18 +763,26 @@ export async function saveProject() {
   }
 }
 
+async function canvasFromUrl(url) {
+  const img = new Image();
+  img.src = url;
+  await img.decode();
+  const c = makeCanvas(img.naturalWidth, img.naturalHeight);
+  c.getContext('2d').drawImage(img, 0, 0);
+  return c;
+}
+
 async function loadProject(file) {
   const data = JSON.parse(await file.text());
   if (data.app !== 'appsisto-photo') throw new Error('Neznámý formát projektu');
   const d = createDoc(data.name || baseName(file.name), data.w, data.h, 'none');
   d.counter = data.counter || data.layers.length + 1;
+  d.guides = data.guides || [];
   for (const ld of data.layers) {
-    const img = new Image();
-    img.src = ld.data;
-    await img.decode();
-    const l = newLayer(ld.name, img.naturalWidth, img.naturalHeight, ld.x, ld.y);
-    l.canvas.getContext('2d').drawImage(img, 0, 0);
-    l.opacity = ld.opacity; l.blend = ld.blend; l.visible = ld.visible; l.text = ld.text || null;
+    const l = newLayer(ld.name, 1, 1, ld.x, ld.y);
+    l.canvas = await canvasFromUrl(ld.data);
+    l.opacity = ld.opacity; l.blend = ld.blend; l.visible = ld.visible; l.text = ld.text || null; l.fx = ld.fx || null;
+    if (ld.mask) l.mask = { canvas: await canvasFromUrl(ld.mask.data), x: ld.mask.x, y: ld.mask.y, enabled: ld.mask.enabled };
     d.layers.push(l);
     if (ld.active) d.activeId = l.id;
   }
@@ -542,4 +791,4 @@ async function loadProject(file) {
   d.dirty = false;
 }
 
-export { editCtx, render };
+export { editCtx, render, cloneCanvas };

@@ -1,11 +1,12 @@
 // Nástroje a obsluha ukazatele nad plátnem.
 import {
-  S, emit, on, render, makeCanvas, activeLayer, insertLayer, newLayer, commit, withLayerCtx,
-  drawLayers, zoomAt, rgba, toast, clamp,
+  S, emit, on, render, makeCanvas, activeLayer, insertLayer, newLayer, commit, withLayerCtx, surf,
+  drawLayers, zoomAt, rgba, grayHex, toast, clamp, editCtx, layerRender,
 } from './core.js';
 import * as ops from './ops.js';
+import * as sel from './select.js';
 
-let view, stage, active = null, space = false, hover = null, prevTool = 'move';
+let view, stage, active = null, space = false, hover = null, prevTool = 'move', cloneSrc = null, cloneOffset = null;
 
 const HANDLES = [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]];
 const d2s = p => ({ x: p.x * S.doc.zoom + S.doc.panX, y: p.y * S.doc.zoom + S.doc.panY });
@@ -22,7 +23,23 @@ function drawHandle(ctx, s) {
   ctx.strokeRect(s.x - 3.5, s.y - 3.5, 7, 7);
 }
 
-// ---------- ručka, lupa, přesun, kapátko ----------
+function hiddenLayer(l) {
+  if (!l) return true;
+  if (!l.visible) { toast('Aktivní vrstva je skrytá'); return true; }
+  return false;
+}
+
+// Přichycení k vodítkům a okrajům dokumentu (6 px na obrazovce).
+function snap(v, axis) {
+  const d = S.doc, tol = 6 / d.zoom, cands = [0, axis === 'x' ? d.w : d.h];
+  if (S.showGuides) d.guides.forEach(g => { if (g.axis === axis) cands.push(g.pos); });
+  let best = v, bd = tol;
+  for (const c of cands) { const dd = Math.abs(c - v); if (dd < bd) { bd = dd; best = c; } }
+  return best;
+}
+const snapP = p => ({ ...p, x: snap(p.x, 'x'), y: snap(p.y, 'y') });
+
+// ---------- ručka, lupa, kapátko ----------
 const hand = {
   cursor: 'grab',
   down(p, e) { this.s = { x: e.clientX, y: e.clientY, px: S.doc.panX, py: S.doc.panY }; },
@@ -30,6 +47,7 @@ const hand = {
     if (!this.s) return;
     S.doc.panX = this.s.px + e.clientX - this.s.x;
     S.doc.panY = this.s.py + e.clientY - this.s.y;
+    emit('view');
     render();
   },
   up() { this.s = null; },
@@ -38,42 +56,6 @@ const hand = {
 const zoom = {
   cursor: 'zoom-in',
   down(p, e) { zoomAt(S.doc.zoom * (e.altKey ? 0.5 : 2), p.sx, p.sy); },
-};
-
-function hitLayer(p) {
-  const d = S.doc, x = Math.floor(p.x), y = Math.floor(p.y);
-  for (let i = d.layers.length - 1; i >= 0; i--) {
-    const l = d.layers[i];
-    if (!l.visible) continue;
-    const lx = x - l.x, ly = y - l.y;
-    if (lx < 0 || ly < 0 || lx >= l.canvas.width || ly >= l.canvas.height) continue;
-    if (l.canvas.getContext('2d').getImageData(lx, ly, 1, 1).data[3] > 8) return l;
-  }
-  return null;
-}
-
-const move = {
-  cursor: 'default',
-  down(p) {
-    const d = S.doc;
-    if (S.opts.move.autoSelect) {
-      const hit = hitLayer(p);
-      if (hit && hit.id !== d.activeId) { d.activeId = hit.id; emit('layers'); }
-    }
-    const l = activeLayer();
-    this.s = l ? { p, l, ox: l.x, oy: l.y, moved: false } : null;
-  },
-  move(p, e) {
-    const s = this.s;
-    if (!s) return;
-    let dx = p.x - s.p.x, dy = p.y - s.p.y;
-    if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
-    s.l.x = s.ox + Math.round(dx);
-    s.l.y = s.oy + Math.round(dy);
-    s.moved = s.l.x !== s.ox || s.l.y !== s.oy;
-    render();
-  },
-  up() { if (this.s && this.s.moved) commit('Přesun'); this.s = null; },
 };
 
 function pickColor(p, toBg) {
@@ -94,60 +76,228 @@ const eyedropper = {
   up() { this.on = false; },
 };
 
+// ---------- přesun (vrstva, vybrané pixely, vodítka) ----------
+function hitLayer(p) {
+  const d = S.doc, x = Math.floor(p.x), y = Math.floor(p.y);
+  for (let i = d.layers.length - 1; i >= 0; i--) {
+    const l = d.layers[i];
+    if (!l.visible) continue;
+    const r = layerRender(l), lx = x - r.x, ly = y - r.y;
+    if (lx < 0 || ly < 0 || lx >= r.canvas.width || ly >= r.canvas.height) continue;
+    if (r.canvas.getContext('2d').getImageData(lx, ly, 1, 1).data[3] > 8) return l;
+  }
+  return null;
+}
+
+function guideAt(p) {
+  const d = S.doc;
+  if (!S.showGuides) return null;
+  const tol = 5 / d.zoom;
+  return d.guides.find(g => Math.abs((g.axis === 'x' ? p.x : p.y) - g.pos) < tol) || null;
+}
+
+// Vyjme vybrané pixely aktivní plochy do plovoucí vrstvy, kterou lze posouvat.
+function startFloat(l) {
+  const d = S.doc, s = surf(l), isMask = s !== l, sl = d.selection;
+  const float = makeCanvas(d.w, d.h), fg = float.getContext('2d');
+  if (isMask) { fg.fillStyle = '#fff'; fg.fillRect(0, 0, d.w, d.h); }
+  fg.drawImage(s.canvas, s.x, s.y);
+  fg.globalCompositeOperation = 'destination-in';
+  fg.drawImage(sl.mask, 0, 0);
+  const base = { canvas: s.canvas, x: s.x, y: s.y }, bg = editCtx(base);
+  bg.globalCompositeOperation = 'destination-out';
+  bg.drawImage(sl.mask, -base.x, -base.y);
+  return { l, s, isMask, base, float, sel0: sl, dx: 0, dy: 0 };
+}
+function composeFloat(f) {
+  const b = f.base;
+  const x0 = Math.min(b.x, f.dx), y0 = Math.min(b.y, f.dy);
+  const x1 = Math.max(b.x + b.canvas.width, f.dx + f.float.width), y1 = Math.max(b.y + b.canvas.height, f.dy + f.float.height);
+  const c = makeCanvas(x1 - x0, y1 - y0), g = c.getContext('2d');
+  g.drawImage(b.canvas, b.x - x0, b.y - y0);
+  g.drawImage(f.float, f.dx - x0, f.dy - y0);
+  return { canvas: c, x: x0, y: y0 };
+}
+function finishFloat(f) {
+  const d = S.doc, r = composeFloat(f);
+  f.s.canvas = r.canvas; f.s.x = r.x; f.s.y = r.y;
+  if (!f.isMask) f.l.text = null;
+  const m = makeCanvas(d.w, d.h);
+  m.getContext('2d').drawImage(f.sel0.mask, f.dx, f.dy);
+  const path = new Path2D();
+  path.addPath(f.sel0.path, new DOMMatrix().translate(f.dx, f.dy));
+  const b = f.sel0.bounds;
+  d.selection = { mask: m, path, bounds: { ...b, x: b.x + f.dx, y: b.y + f.dy } };
+  S.preview = null;
+  commit('Přesun výběru');
+}
+function moveLayerBy(l, dx, dy) {
+  l.x += dx; l.y += dy;
+  if (l.mask) { l.mask.x += dx; l.mask.y += dy; }
+}
+
+const move = {
+  cursor: 'default',
+  down(p) {
+    const d = S.doc;
+    this.s = null; this.g = null; this.f = null;
+    const g = guideAt(p);
+    if (g) { this.g = g; return; }
+    if (d.selection) {
+      const l = activeLayer();
+      if (hiddenLayer(l)) return;
+      this.f = startFloat(l);
+      this.f.p = p;
+      S.preview = { layerId: l.id, target: this.f.isMask ? 'mask' : 'pixels', surface: () => composeFloat(this.f) };
+      render();
+      return;
+    }
+    if (S.opts.move.autoSelect) {
+      const hit = hitLayer(p);
+      if (hit && hit.id !== d.activeId) { d.activeId = hit.id; emit('layers'); }
+    }
+    const l = activeLayer();
+    this.s = l ? { p, l, ox: l.x, oy: l.y, moved: false } : null;
+  },
+  move(p, e) {
+    if (this.g) {
+      this.g.pos = Math.round(this.g.axis === 'x' ? p.x : p.y);
+      this.g.out = this.g.axis === 'x' ? p.sx < 0 : p.sy < 0;
+      render();
+      return;
+    }
+    const s = this.s || this.f;
+    if (!s) return;
+    let dx = p.x - s.p.x, dy = p.y - s.p.y;
+    if (e.shiftKey) { if (Math.abs(dx) > Math.abs(dy)) dy = 0; else dx = 0; }
+    dx = Math.round(dx); dy = Math.round(dy);
+    if (this.f) { this.f.dx = dx; this.f.dy = dy; render(); return; }
+    moveLayerBy(s.l, s.ox + dx - s.l.x, s.oy + dy - s.l.y);
+    s.moved = s.l.x !== s.ox || s.l.y !== s.oy;
+    render();
+  },
+  up() {
+    if (this.g) {
+      if (this.g.out) S.doc.guides = S.doc.guides.filter(x => x !== this.g);
+      this.g = null;
+      render();
+      return;
+    }
+    if (this.f) {
+      const f = this.f;
+      this.f = null;
+      if (f.dx || f.dy) finishFloat(f); else { S.preview = null; render(); }
+      return;
+    }
+    if (this.s && this.s.moved) commit('Přesun');
+    this.s = null;
+  },
+  draw(ctx) {
+    if (!this.f || !S.doc.selection) return;
+    const d = S.doc;
+    ctx.transform(d.zoom, 0, 0, d.zoom, d.panX + this.f.dx * d.zoom, d.panY + this.f.dy * d.zoom);
+    ctx.lineWidth = 1 / d.zoom;
+    ctx.strokeStyle = '#41B654';
+    ctx.setLineDash([4 / d.zoom, 4 / d.zoom]);
+    ctx.stroke(this.f.sel0.path);
+  },
+};
+
 // ---------- výběry ----------
 const clampP = p => ({ x: clamp(p.x, 0, S.doc.w), y: clamp(p.y, 0, S.doc.h) });
+
+function selMode(e) {
+  if (e.shiftKey && e.altKey) return 'intersect';
+  if (e.shiftKey) return 'add';
+  if (e.altKey) return 'subtract';
+  return S.opts.select.mode;
+}
+const MODE_LABEL = { new: '', add: ' (přidat)', subtract: ' (odečíst)', intersect: ' (průnik)' };
+
+function finishSel(mask, mode, vpath, vbounds, label) {
+  const f = S.opts.select.feather;
+  if (f > 0) { mask = sel.featherMask(mask, f); vpath = null; vbounds = null; }
+  S.doc.selection = sel.combine(S.doc.selection, mask, mode, vpath, vbounds);
+  commit(label + MODE_LABEL[mode]);
+}
+
+function drawShapeOutline(ctx, path) {
+  const d = S.doc;
+  ctx.transform(d.zoom, 0, 0, d.zoom, d.panX, d.panY);
+  ctx.lineWidth = 1 / d.zoom;
+  ctx.strokeStyle = '#fff';
+  ctx.setLineDash([]);
+  ctx.stroke(path);
+  ctx.strokeStyle = '#000';
+  ctx.setLineDash([4 / d.zoom, 4 / d.zoom]);
+  ctx.stroke(path);
+}
 
 function marquee(kind) {
   return {
     cursor: 'crosshair',
-    down(p) { this.a = clampP(p); this.prev = S.doc.selection; this.drag = false; },
+    down(p, e) {
+      this.a = snapP(clampP(p));
+      this.mode = selMode(e);
+      this.shiftStart = e.shiftKey;
+      this.shape = null;
+    },
     move(p, e) {
       if (!this.a) return;
-      const a = this.a, b = clampP(p);
+      const a = this.a, b = snapP(clampP(p));
       let w = b.x - a.x, h = b.y - a.y;
-      if (e.shiftKey) { const m = Math.min(Math.abs(w), Math.abs(h)); w = Math.sign(w) * m; h = Math.sign(h) * m; }
+      if (e.shiftKey && !this.shiftStart) { const m = Math.min(Math.abs(w), Math.abs(h)); w = Math.sign(w) * m; h = Math.sign(h) * m; }
       const x = Math.round(Math.min(a.x, a.x + w)), y = Math.round(Math.min(a.y, a.y + h));
       const W = Math.round(Math.abs(w)), H = Math.round(Math.abs(h));
-      if (W < 1 || H < 1) return;
-      this.drag = true;
+      if (W < 1 || H < 1) { this.shape = null; render(); return; }
       const path = new Path2D();
       if (kind === 'rect') path.rect(x, y, W, H);
       else path.ellipse(x + W / 2, y + H / 2, W / 2, H / 2, 0, 0, Math.PI * 2);
-      S.doc.selection = { path, bounds: { x, y, w: W, h: H } };
+      this.shape = { path, bounds: { x, y, w: W, h: H } };
       render();
     },
     up() {
       if (!this.a) return;
       this.a = null;
-      if (this.drag) commit(kind === 'rect' ? 'Obdélníkový výběr' : 'Eliptický výběr');
-      else if (this.prev) { S.doc.selection = null; commit('Zrušit výběr'); }
+      const sh = this.shape;
+      this.shape = null;
+      if (sh) finishSel(sel.maskFromPath(sh.path), this.mode, sh.path, sh.bounds, kind === 'rect' ? 'Obdélníkový výběr' : 'Eliptický výběr');
+      else if (this.mode === 'new' && S.doc.selection) { S.doc.selection = null; commit('Zrušit výběr'); }
+      else render();
     },
+    draw(ctx) { if (this.shape) drawShapeOutline(ctx, this.shape.path); },
   };
 }
 
 const lasso = {
   cursor: 'crosshair',
-  down(p) { this.pts = [clampP(p)]; this.prev = S.doc.selection; },
-  move(p) {
-    if (!this.pts) return;
-    this.pts.push(clampP(p));
-    if (this.pts.length < 3) return;
+  down(p, e) { this.pts = [clampP(p)]; this.mode = selMode(e); },
+  move(p) { if (this.pts) { this.pts.push(clampP(p)); render(); } },
+  path() {
     const path = new Path2D();
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    this.pts.forEach((q, i) => {
-      if (i) path.lineTo(q.x, q.y); else path.moveTo(q.x, q.y);
-      x0 = Math.min(x0, q.x); y0 = Math.min(y0, q.y); x1 = Math.max(x1, q.x); y1 = Math.max(y1, q.y);
-    });
+    this.pts.forEach((q, i) => (i ? path.lineTo(q.x, q.y) : path.moveTo(q.x, q.y)));
     path.closePath();
-    S.doc.selection = { path, bounds: { x: Math.floor(x0), y: Math.floor(y0), w: Math.ceil(x1 - x0), h: Math.ceil(y1 - y0) } };
-    render();
+    return path;
   },
   up() {
     if (!this.pts) return;
-    const n = this.pts.length;
+    const pts = this.pts, path = pts.length >= 3 ? this.path() : null;
     this.pts = null;
-    if (n >= 3) commit('Laso');
-    else if (this.prev) { S.doc.selection = null; commit('Zrušit výběr'); }
+    if (path) finishSel(sel.maskFromPath(path), this.mode, this.mode === 'new' ? path : null, null, 'Laso');
+    else if (this.mode === 'new' && S.doc.selection) { S.doc.selection = null; commit('Zrušit výběr'); }
+    else render();
+  },
+  draw(ctx) { if (this.pts && this.pts.length > 1) drawShapeOutline(ctx, this.path()); },
+};
+
+const wand = {
+  cursor: 'crosshair',
+  down(p, e) {
+    const o = S.opts.wand, l = activeLayer();
+    if (!o.allLayers && !l) return;
+    const m = sel.floodMask(sel.sampleCanvas(l, o.allLayers), Math.floor(p.x), Math.floor(p.y), o.tolerance, o.contiguous);
+    if (!m) return;
+    finishSel(m, selMode(e), null, null, 'Kouzelná hůlka');
   },
 };
 
@@ -192,7 +342,7 @@ export const crop = {
     const r = this.r, h = this.handleAt(p);
     if (h) this.s = { mode: 'handle', h, r0: { ...r } };
     else if (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h) this.s = { mode: 'move', p, r0: { ...r } };
-    else this.s = { mode: 'handle', h: [1, 1], r0: { x: p.x, y: p.y, w: 0, h: 0 } };
+    else { const q = snapP(p); this.s = { mode: 'handle', h: [1, 1], r0: { x: q.x, y: q.y, w: 0, h: 0 } }; }
   },
   move(p) {
     const s = this.s;
@@ -200,6 +350,7 @@ export const crop = {
     const r0 = s.r0, k = this.ratio();
     if (s.mode === 'move') this.r = { ...r0, x: r0.x + p.x - s.p.x, y: r0.y + p.y - s.p.y };
     else {
+      p = k ? p : snapP(p);
       const [hx, hy] = s.h;
       let { x, y, w, h } = r0;
       if (hx && hy) {
@@ -252,7 +403,7 @@ export const crop = {
   },
 };
 
-// ---------- štětec a guma ----------
+// ---------- štětec, guma, razítko ----------
 function makeStamp(size, hardness, color) {
   const s = Math.max(1, size), c = makeCanvas(s + 2, s + 2), g = c.getContext('2d');
   const cx = (s + 2) / 2, r = s / 2;
@@ -268,33 +419,58 @@ function makeStamp(size, hardness, color) {
   return c;
 }
 
-function paintTool(erase) {
+function paintTool(kind) {
+  const erase = kind === 'eraser', clone = kind === 'clone';
   return {
     cursor: 'crosshair',
     down(p, e) {
       const l = activeLayer(), d = S.doc;
       this.s = null;
-      if (!l) return;
-      if (!l.visible) return toast('Aktivní vrstva je skrytá');
-      const o = erase ? S.opts.eraser : S.opts.brush;
-      const x0 = Math.min(l.x, 0), y0 = Math.min(l.y, 0);
-      const x1 = Math.max(l.x + l.canvas.width, d.w), y1 = Math.max(l.y + l.canvas.height, d.h);
+      if (hiddenLayer(l)) return;
+      if (clone && e.altKey) {
+        cloneSrc = { x: p.x, y: p.y };
+        cloneOffset = null;
+        toast('Zdroj nastaven – teď malujte tam, kam chcete obsah zkopírovat');
+        render();
+        return;
+      }
+      if (clone && !cloneSrc) return toast('Nejdřív Alt+klikněte na místo, odkud se má kopírovat');
+      const sf = surf(l), isMask = sf !== l, o = S.opts[kind];
+      const x0 = Math.min(sf.x, 0), y0 = Math.min(sf.y, 0);
+      const x1 = Math.max(sf.x + sf.canvas.width, d.w), y1 = Math.max(sf.y + sf.canvas.height, d.h);
+      // na masce guma maluje bílou (odkrývá), štětec odstínem šedi
+      const color = erase ? (isMask ? '#ffffff' : '#000000') : clone ? '#000000' : isMask ? grayHex(S.fg) : S.fg;
       const s = this.s = {
-        l, o, bx: x0, by: y0,
+        l, sf, isMask, o, bx: x0, by: y0,
         stroke: makeCanvas(d.w, d.h), scratch: makeCanvas(x1 - x0, y1 - y0),
-        stamp: makeStamp(o.size, o.hardness, erase ? '#000000' : S.fg),
+        masked: d.selection ? makeCanvas(d.w, d.h) : null,
+        stamp: makeStamp(o.size, o.hardness, color),
         spacing: Math.max(1, o.size * 0.1), carry: 0, last: p,
       };
       s.sctx = s.stroke.getContext('2d');
       s.cctx = s.scratch.getContext('2d');
       s.carry = s.spacing;
+      if (clone) {
+        s.src = makeCanvas(d.w, d.h);
+        const g = s.src.getContext('2d');
+        if (isMask) { g.fillStyle = '#fff'; g.fillRect(0, 0, d.w, d.h); }
+        g.drawImage(sf.canvas, sf.x, sf.y);
+        if (!cloneOffset || !S.opts.clone.aligned) cloneOffset = { x: cloneSrc.x - p.x, y: cloneSrc.y - p.y };
+        s.tmp = makeCanvas(s.stamp.width, s.stamp.height);
+      }
       if (e.shiftKey && d.lastPt) { s.last = d.lastPt; s.carry = 0; this.seg(p); } else this.dab(p);
-      S.preview = { layerId: l.id, draw: ctx => { this.compose(); ctx.drawImage(s.scratch, s.bx, s.by); } };
+      S.preview = { layerId: l.id, target: isMask ? 'mask' : 'pixels', surface: () => { this.compose(); return { canvas: s.scratch, x: s.bx, y: s.by }; } };
       render();
     },
     dab(p) {
-      const s = this.s;
-      s.sctx.drawImage(s.stamp, p.x - s.stamp.width / 2, p.y - s.stamp.height / 2);
+      const s = this.s, w = s.stamp.width, h = s.stamp.height, x = p.x - w / 2, y = p.y - h / 2;
+      if (!clone) { s.sctx.drawImage(s.stamp, x, y); return; }
+      const g = s.tmp.getContext('2d');
+      g.globalCompositeOperation = 'copy';
+      g.drawImage(s.src, -(x + cloneOffset.x), -(y + cloneOffset.y));
+      g.globalCompositeOperation = 'destination-in';
+      g.drawImage(s.stamp, 0, 0);
+      s.sctx.drawImage(s.tmp, x, y);
     },
     seg(p) {
       const s = this.s, a = s.last, dist = Math.hypot(p.x - a.x, p.y - a.y);
@@ -309,17 +485,23 @@ function paintTool(erase) {
     },
     compose() {
       const s = this.s, c = s.cctx;
+      let stroke = s.stroke;
+      if (s.masked) {
+        const m = s.masked.getContext('2d');
+        m.globalCompositeOperation = 'copy';
+        m.drawImage(s.stroke, 0, 0);
+        m.globalCompositeOperation = 'destination-in';
+        m.drawImage(S.doc.selection.mask, 0, 0);
+        stroke = s.masked;
+      }
       c.setTransform(1, 0, 0, 1, 0, 0);
       c.globalAlpha = 1;
       c.globalCompositeOperation = 'copy';
-      c.drawImage(s.l.canvas, s.l.x - s.bx, s.l.y - s.by);
-      c.save();
-      c.translate(-s.bx, -s.by);
-      if (S.doc.selection) c.clip(S.doc.selection.path, 'evenodd');
-      c.globalCompositeOperation = erase ? 'destination-out' : 'source-over';
+      c.drawImage(s.sf.canvas, s.sf.x - s.bx, s.sf.y - s.by);
+      c.globalCompositeOperation = erase && !s.isMask ? 'destination-out' : 'source-over';
       c.globalAlpha = s.o.opacity / 100;
-      c.drawImage(s.stroke, 0, 0);
-      c.restore();
+      c.drawImage(stroke, -s.bx, -s.by);
+      c.globalAlpha = 1;
     },
     move(p, e) {
       if (!this.s) return;
@@ -331,21 +513,29 @@ function paintTool(erase) {
       const s = this.s;
       if (!s) return;
       this.compose();
-      s.l.canvas = s.scratch; s.l.x = s.bx; s.l.y = s.by; s.l.text = null;
+      s.sf.canvas = s.scratch; s.sf.x = s.bx; s.sf.y = s.by;
+      if (!s.isMask) s.l.text = null;
       S.preview = null;
       S.doc.lastPt = s.last;
       this.s = null;
-      commit(erase ? 'Guma' : 'Štětec');
+      commit(erase ? 'Guma' : clone ? 'Razítko' : 'Štětec');
     },
     draw(ctx) {
       if (!hover) return;
-      const o = erase ? S.opts.eraser : S.opts.brush, r = Math.max(1.5, o.size / 2 * S.doc.zoom);
+      const o = S.opts[kind], r = Math.max(1.5, o.size / 2 * S.doc.zoom);
       ctx.setLineDash([]);
       ctx.lineWidth = 1;
       ctx.strokeStyle = 'rgba(0,0,0,.8)';
       ctx.beginPath(); ctx.arc(hover.sx, hover.sy, r + 1, 0, Math.PI * 2); ctx.stroke();
       ctx.strokeStyle = 'rgba(255,255,255,.9)';
       ctx.beginPath(); ctx.arc(hover.sx, hover.sy, r, 0, Math.PI * 2); ctx.stroke();
+      if (clone && cloneSrc) {
+        const src = cloneOffset ? { x: hover.x + cloneOffset.x, y: hover.y + cloneOffset.y } : cloneSrc, q = d2s(src);
+        ctx.strokeStyle = '#fff';
+        ctx.beginPath(); ctx.moveTo(q.x - 7, q.y); ctx.lineTo(q.x + 7, q.y); ctx.moveTo(q.x, q.y - 7); ctx.lineTo(q.x, q.y + 7); ctx.stroke();
+        ctx.strokeStyle = '#000';
+        ctx.beginPath(); ctx.arc(q.x, q.y, r, 0, Math.PI * 2); ctx.stroke();
+      }
     },
   };
 }
@@ -360,10 +550,8 @@ function snapAngle(a, b) {
 const gradient = {
   cursor: 'crosshair',
   down(p) {
-    const l = activeLayer();
     this.a = null;
-    if (!l) return;
-    if (!l.visible) return toast('Aktivní vrstva je skrytá');
+    if (hiddenLayer(activeLayer())) return;
     this.a = p; this.b = p;
   },
   move(p, e) { if (!this.a) return; this.b = e.shiftKey ? snapAngle(this.a, p) : p; render(); },
@@ -375,14 +563,13 @@ const gradient = {
     const dist = Math.hypot(b.x - a.x, b.y - a.y);
     if (dist < 2) return;
     const o = S.opts.gradient, d = S.doc, l = activeLayer();
-    let stops = o.preset === 'fg-bg' ? [S.fg, S.bg]
-      : o.preset === 'fg-transparent' ? [S.fg, rgba(S.fg, 0)]
-        : ['#000000', 'rgba(0,0,0,0)'];
-    if (o.reverse) stops = stops.reverse();
-    withLayerCtx(l, ctx => {
+    withLayerCtx(l, (ctx, isMask) => {
+      const fg = isMask ? grayHex(S.fg) : S.fg, bg = isMask ? grayHex(S.bg) : S.bg;
+      let stops = o.preset === 'fg-bg' ? [fg, bg] : o.preset === 'fg-transparent' ? [fg, rgba(fg, 0)] : ['#000000', 'rgba(0,0,0,0)'];
+      if (o.reverse) stops = stops.reverse();
       const g = o.type === 'linear' ? ctx.createLinearGradient(a.x, a.y, b.x, b.y) : ctx.createRadialGradient(a.x, a.y, 0, a.x, a.y, dist);
       g.addColorStop(0, stops[0]); g.addColorStop(1, stops[1]);
-      if (o.preset === 'erase') ctx.globalCompositeOperation = 'destination-out';
+      if (o.preset === 'erase' && !isMask) ctx.globalCompositeOperation = 'destination-out';
       ctx.globalAlpha = o.opacity / 100;
       ctx.fillStyle = g;
       ctx.fillRect(0, 0, d.w, d.h);
@@ -405,42 +592,18 @@ const bucket = {
   cursor: 'crosshair',
   down(p) {
     const l = activeLayer(), d = S.doc;
-    if (!l) return;
-    if (!l.visible) return toast('Aktivní vrstva je skrytá');
-    const x = Math.floor(p.x), y = Math.floor(p.y), w = d.w, h = d.h;
-    if (x < 0 || y < 0 || x >= w || y >= h) return;
-    const o = S.opts.bucket;
-    const src = makeCanvas(w, h), sctx = src.getContext('2d', { willReadFrequently: true });
-    sctx.drawImage(l.canvas, l.x, l.y);
-    const px = sctx.getImageData(0, 0, w, h).data;
-    const i0 = (y * w + x) * 4, tr = px[i0], tg = px[i0 + 1], tb = px[i0 + 2], ta = px[i0 + 3], tol = o.tolerance;
-    const match = i => {
-      const k = i * 4;
-      return Math.abs(px[k] - tr) <= tol && Math.abs(px[k + 1] - tg) <= tol && Math.abs(px[k + 2] - tb) <= tol && Math.abs(px[k + 3] - ta) <= tol;
-    };
-    const mask = new Uint8Array(w * h);
-    if (o.contiguous) {
-      const stack = [y * w + x];
-      while (stack.length) {
-        const i = stack.pop();
-        if (mask[i]) continue;
-        if (!match(i)) { mask[i] = 2; continue; }
-        mask[i] = 1;
-        const cx = i % w;
-        if (cx > 0) stack.push(i - 1);
-        if (cx < w - 1) stack.push(i + 1);
-        if (i >= w) stack.push(i - w);
-        if (i < w * (h - 1)) stack.push(i + w);
-      }
-    } else for (let i = 0; i < w * h; i++) if (match(i)) mask[i] = 1;
-    const out = new ImageData(w, h), od = out.data;
-    const n = parseInt(S.fg.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
-    for (let i = 0; i < w * h; i++) {
-      if (mask[i] === 1) { const k = i * 4; od[k] = r; od[k + 1] = g; od[k + 2] = b; od[k + 3] = 255; }
-    }
-    const mc = makeCanvas(w, h);
-    mc.getContext('2d').putImageData(out, 0, 0);
-    withLayerCtx(l, ctx => { ctx.globalAlpha = o.opacity / 100; ctx.drawImage(mc, 0, 0); });
+    if (hiddenLayer(l)) return;
+    const o = S.opts.bucket, sf = surf(l), isMask = sf !== l;
+    const src = makeCanvas(d.w, d.h), g = src.getContext('2d', { willReadFrequently: true });
+    if (isMask) { g.fillStyle = '#fff'; g.fillRect(0, 0, d.w, d.h); }
+    g.drawImage(sf.canvas, sf.x, sf.y);
+    const m = sel.floodMask(src, Math.floor(p.x), Math.floor(p.y), o.tolerance, o.contiguous);
+    if (!m) return;
+    const mg = m.getContext('2d');
+    mg.globalCompositeOperation = 'source-in';
+    mg.fillStyle = isMask ? grayHex(S.fg) : S.fg;
+    mg.fillRect(0, 0, d.w, d.h);
+    withLayerCtx(l, ctx => { ctx.globalAlpha = o.opacity / 100; ctx.drawImage(m, 0, 0); });
     commit('Plechovka barvy');
   },
 };
@@ -542,22 +705,23 @@ export const text = {
     S.preview = null;
   },
   draw() { this.position(); },
-  // Změna písma v pruhu voleb: přepíše rozpracovaný text nebo aktivní textovou vrstvu.
-  optsChanged() {
+  // Změna písma nebo barvy: přepíše rozpracovaný text nebo aktivní textovou vrstvu.
+  optsChanged(color) {
     if (this.ta) return this.position();
     const l = activeLayer();
     if (!l || !l.text) return;
     const pad = textPad(l.text.size), x = l.x + pad, y = l.y + pad;
     Object.assign(l.text, S.opts.text);
+    if (color) l.text.color = S.fg;
     renderText(l, x, y);
-    commit('Formát textu');
+    commit(color ? 'Barva textu' : 'Formát textu');
   },
 };
 
 // ---------- tvary ----------
 const shape = {
   cursor: 'crosshair',
-  down(p) { this.a = p; this.b = p; },
+  down(p) { this.a = snapP(p); this.b = this.a; },
   move(p, e) {
     if (!this.a) return;
     const a = this.a, kind = S.opts.shape.kind;
@@ -565,7 +729,7 @@ const shape = {
     else if (e.shiftKey) {
       const m = Math.max(Math.abs(p.x - a.x), Math.abs(p.y - a.y));
       p = { x: a.x + Math.sign(p.x - a.x) * m, y: a.y + Math.sign(p.y - a.y) * m };
-    }
+    } else p = snapP(p);
     this.b = p;
     render();
   },
@@ -617,28 +781,60 @@ function unrot(p, o, rot) {
   return { x: dx * c - dy * s, y: dx * s + dy * c };
 }
 
+// Přenese plochu {canvas, x, y} transformací T (střed c0 → T.cx/cy, otočení, měřítko).
+function transformSurface(src, t, hq) {
+  if (t.sx === 1 && t.sy === 1 && t.rot === 0) {
+    return { canvas: src.canvas, x: Math.round(src.x + t.cx - t.c0.x), y: Math.round(src.y + t.cy - t.c0.y) };
+  }
+  const cw = src.canvas.width, ch = src.canvas.height, lx = src.x - t.c0.x, ly = src.y - t.c0.y;
+  const c = Math.cos(t.rot), s = Math.sin(t.rot);
+  const pts = [[lx, ly], [lx + cw, ly], [lx + cw, ly + ch], [lx, ly + ch]].map(([x, y]) => {
+    x *= t.sx; y *= t.sy;
+    return { x: t.cx + x * c - y * s, y: t.cy + x * s + y * c };
+  });
+  const x0 = Math.floor(Math.min(...pts.map(p => p.x))), y0 = Math.floor(Math.min(...pts.map(p => p.y)));
+  const x1 = Math.ceil(Math.max(...pts.map(p => p.x))), y1 = Math.ceil(Math.max(...pts.map(p => p.y)));
+  const out = makeCanvas(x1 - x0, y1 - y0), g = out.getContext('2d');
+  g.imageSmoothingQuality = hq ? 'high' : 'low';
+  g.translate(t.cx - x0, t.cy - y0); g.rotate(t.rot); g.scale(t.sx, t.sy);
+  g.drawImage(src.canvas, lx, ly);
+  return { canvas: out, x: x0, y: y0 };
+}
+
+function transformedLayer(l, t, hq) {
+  if (t.target === 'mask') return { ...l, mask: { ...l.mask, ...transformSurface(t.s0, t, hq) } };
+  const r = transformSurface(t.s0, t, hq), tmp = { ...l, canvas: r.canvas, x: r.x, y: r.y };
+  if (t.m0) tmp.mask = { ...l.mask, ...transformSurface(t.m0, t, hq) };
+  return tmp;
+}
+
 export function startTransform() {
   const l = activeLayer();
   if (!l || T) return;
-  if (!l.visible) return toast('Aktivní vrstva je skrytá');
-  const b = ops.contentBounds(l.canvas);
-  if (!b) return toast('Vrstva je prázdná');
-  if (b.w !== l.canvas.width || b.h !== l.canvas.height) {
-    const c = makeCanvas(b.w, b.h);
-    c.getContext('2d').drawImage(l.canvas, -b.x, -b.y);
-    l.canvas = c; l.x += b.x; l.y += b.y;
+  if (hiddenLayer(l)) return;
+  const sf = surf(l), isMask = sf !== l;
+  let s0 = { canvas: sf.canvas, x: sf.x, y: sf.y };
+  if (!isMask) {
+    const b = ops.contentBounds(l.canvas);
+    if (!b) return toast('Vrstva je prázdná');
+    if (b.w !== l.canvas.width || b.h !== l.canvas.height) {
+      const c = makeCanvas(b.w, b.h);
+      c.getContext('2d').drawImage(l.canvas, -b.x, -b.y);
+      s0 = { canvas: c, x: l.x + b.x, y: l.y + b.y };
+    }
   }
   if (S.tool !== 'transform') prevTool = S.tool;
   setTool('transform');
-  T = { l, w: l.canvas.width, h: l.canvas.height, cx: l.x + l.canvas.width / 2, cy: l.y + l.canvas.height / 2, sx: 1, sy: 1, rot: 0 };
+  const w = s0.canvas.width, h = s0.canvas.height, c0 = { x: s0.x + w / 2, y: s0.y + h / 2 };
+  T = {
+    l, target: isMask ? 'mask' : 'pixels', s0, m0: !isMask && l.mask ? { canvas: l.mask.canvas, x: l.mask.x, y: l.mask.y } : null,
+    w, h, c0, cx: c0.x, cy: c0.y, sx: 1, sy: 1, rot: 0, moved: false,
+  };
   S.preview = {
     layerId: l.id,
-    draw(ctx) {
-      ctx.save();
-      ctx.translate(T.cx, T.cy); ctx.rotate(T.rot); ctx.scale(T.sx, T.sy);
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(l.canvas, -T.w / 2, -T.h / 2);
-      ctx.restore();
+    draw(ctx, layer) {
+      const r = layerRender(transformedLayer(layer, T, false), true);
+      ctx.drawImage(r.canvas, r.x, r.y);
     },
   };
   emit('xform');
@@ -647,22 +843,13 @@ export function startTransform() {
 
 export function commitTransform(keepTool) {
   if (!T) return;
-  const t = T, l = t.l;
+  const t = T, l = t.l, pure = t.sx === 1 && t.sy === 1 && t.rot === 0;
   T = null;
   S.preview = null;
-  if (t.sx === 1 && t.sy === 1 && t.rot === 0) {
-    l.x = Math.round(t.cx - t.w / 2); l.y = Math.round(t.cy - t.h / 2);
-  } else {
-    const pts = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([hx, hy]) => tPoint(hx, hy, t));
-    const x0 = Math.floor(Math.min(...pts.map(p => p.x))), y0 = Math.floor(Math.min(...pts.map(p => p.y)));
-    const x1 = Math.ceil(Math.max(...pts.map(p => p.x))), y1 = Math.ceil(Math.max(...pts.map(p => p.y)));
-    const c = makeCanvas(x1 - x0, y1 - y0), ctx = c.getContext('2d');
-    ctx.imageSmoothingQuality = 'high';
-    ctx.translate(t.cx - x0, t.cy - y0); ctx.rotate(t.rot); ctx.scale(t.sx, t.sy);
-    ctx.drawImage(l.canvas, -t.w / 2, -t.h / 2);
-    l.canvas = c; l.x = x0; l.y = y0; l.text = null;
-  }
-  commit('Volná transformace');
+  const r = transformedLayer(l, t, true);
+  l.canvas = r.canvas; l.x = r.x; l.y = r.y; l.mask = r.mask;
+  if (!pure && t.target === 'pixels') l.text = null;
+  if (t.moved || !pure) commit('Volná transformace'); else render();
   if (!keepTool) setTool(prevTool);
 }
 
@@ -695,6 +882,7 @@ const transform = {
     const s = this.s;
     if (!s || !T) return;
     const t0 = s.t0;
+    T.moved = true;
     if (s.mode === 'move') { T.cx = t0.cx + p.x - s.p.x; T.cy = t0.cy + p.y - s.p.y; }
     else if (s.mode === 'rot') {
       let r = t0.rot + Math.atan2(p.y - T.cy, p.x - T.cx) - s.a0;
@@ -727,8 +915,8 @@ const transform = {
 
 // ---------- přepínání nástrojů ----------
 export const tools = {
-  move, marquee: marquee('rect'), ellipse: marquee('ellipse'), lasso, crop, eyedropper,
-  brush: paintTool(false), eraser: paintTool(true), gradient, bucket, text, shape, hand, zoom, transform,
+  move, marquee: marquee('rect'), ellipse: marquee('ellipse'), lasso, wand, crop, eyedropper,
+  brush: paintTool('brush'), clone: paintTool('clone'), eraser: paintTool('eraser'), gradient, bucket, text, shape, hand, zoom, transform,
 };
 
 function updateCursor() {
@@ -765,10 +953,17 @@ export function toolKey(key) {
 }
 
 export function nudge(dx, dy) {
-  if (T) { T.cx += dx; T.cy += dy; emit('xform'); render(); return; }
+  if (T) { T.cx += dx; T.cy += dy; T.moved = true; emit('xform'); render(); return; }
   const l = activeLayer();
   if (!l) return;
-  l.x += dx; l.y += dy;
+  if (S.doc.selection) {
+    if (hiddenLayer(l)) return;
+    const f = startFloat(l);
+    f.dx = dx; f.dy = dy;
+    finishFloat(f);
+    return;
+  }
+  moveLayerBy(l, dx, dy);
   commit('Posun');
 }
 
@@ -790,8 +985,10 @@ export function initTools(canvas) {
   view.addEventListener('pointermove', e => {
     if (!S.doc) return;
     hover = pt(e);
+    emit('pointer', hover);
     if (active) active.move && active.move(hover, e);
-    else if (S.tool === 'brush' || S.tool === 'eraser') render();
+    else if (S.tool === 'brush' || S.tool === 'eraser' || S.tool === 'clone') render();
+    else if (S.tool === 'move') view.style.cursor = space ? 'grab' : guideAt(hover) ? (guideAt(hover).axis === 'x' ? 'ew-resize' : 'ns-resize') : 'default';
   });
   const end = e => {
     if (!active) return;
@@ -813,6 +1010,7 @@ export function initTools(canvas) {
     } else {
       S.doc.panX -= e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX;
       S.doc.panY -= e.shiftKey && !e.deltaX ? 0 : e.deltaY;
+      emit('view');
       render();
     }
   }, { passive: false });
@@ -823,6 +1021,8 @@ export function initTools(canvas) {
     if (T) { T = null; S.preview = null; S.tool = prevTool; emit('tool'); }
     if (text.ta) text.close();
     if (S.tool === 'crop') crop.activate();
+    move.f = null;
+    cloneSrc = null; cloneOffset = null;
     updateCursor();
   });
 }

@@ -1,9 +1,10 @@
 // Service worker: aplikace funguje offline. Síť má přednost (aktualizace se
 // projeví hned), cache slouží jako záloha bez připojení.
-const CACHE = 'appsisto-photo-v1';
+const CACHE = 'appsisto-photo-v2';
 const ASSETS = [
   './', 'index.html', 'styles.css', 'manifest.webmanifest',
-  'js/main.js', 'js/core.js', 'js/ops.js', 'js/tools.js', 'js/ui.js',
+  'js/main.js', 'js/core.js', 'js/ops.js', 'js/tools.js', 'js/ui.js', 'js/select.js', 'js/psd.js', 'js/rulers.js',
+  'vendor/ag-psd.js',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png',
 ];
 
